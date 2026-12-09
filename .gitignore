@@ -1,0 +1,20 @@
+# Large datasets and generated artifacts
+/raw/*
+!/raw/README.md
+!/raw/manifest.csv
+/analysis_output/
+/generated_reports/
+*.parquet
+*.duckdb
+*.duckdb.wal
+*.xlsx
+# R / RStudio local state
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+.Renviron
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/

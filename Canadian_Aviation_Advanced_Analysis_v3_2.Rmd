@@ -1,0 +1,598 @@
+---
+title: "Canadian Aviation | Advanced Flight-Level Analytics (v3.2)"
+subtitle: "Carrier competition, route evolution, network structure & aircraft rotations | 2024–2026"
+author: "Analysis of observed ADS-B tracks; not a complete operations census"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+    df_print: paged
+params:
+  output_dir: "analysis_output"
+  memory_limit: "4GB"
+  threads: 4
+  analysis_scope: "core"
+  comparable_missing_may_days: true
+  minimum_corridor_legs: 150
+  minimum_active_corridor_year: 25
+  create_excel: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=FALSE, warning=FALSE, message=FALSE,
+                      fig.width=10.5, fig.height=5.2, dpi=120,
+                      out.width='100%')
+required_packages <- c('DBI','duckdb','knitr','rmarkdown','ggplot2','scales','writexl')
+missing_packages <- required_packages[!vapply(required_packages, requireNamespace,
+                                            logical(1), quietly=TRUE)]
+if (length(missing_packages)) stop('Install missing R packages in the RStudio Console: install.packages(c(',
+                                   paste(sprintf('"%s"', missing_packages), collapse=', '), '))')
+library(DBI)
+library(ggplot2)
+library(scales)
+
+# Place this .Rmd beside raw/ and analysis_output/ in canadian_flight_full_loader.
+# No worldwide Parquet reload. The previously generated DuckDB is read directly.
+work_dir <- normalizePath(getwd(), winslash='/', mustWork=TRUE)
+project_candidates <- unique(c(
+  work_dir,
+  file.path(work_dir, 'canadian_flight_full_loader'),
+  dirname(work_dir),
+  file.path(Sys.getenv('USERPROFILE'), 'Downloads', 'Canadian_Flights_Full_Archive_Loader',
+            'canadian_flight_full_loader'),
+  file.path(path.expand('~'), 'Downloads', 'Canadian_Flights_Full_Archive_Loader',
+            'canadian_flight_full_loader')
+))
+lookup_db <- function(root) file.path(root, params$output_dir,
+                                     'canadian_flight_analysis.duckdb')
+hits <- project_candidates[file.exists(vapply(project_candidates, lookup_db, character(1)))]
+if (!length(hits)) stop('Could not find analysis_output/canadian_flight_analysis.duckdb. ',
+                        'Place this Rmd in canadian_flight_full_loader next to raw/ and ',
+                        'analysis_output/. First knit the v2 report to create the database.')
+project_dir <- normalizePath(hits[1], winslash='/', mustWork=TRUE)
+db_path <- normalizePath(lookup_db(project_dir), winslash='/', mustWork=TRUE)
+output_dir <- file.path(project_dir, 'analysis_output', 'advanced_v3')
+dir.create(output_dir, showWarnings=FALSE, recursive=TRUE)
+output_dir <- normalizePath(output_dir, winslash='/', mustWork=TRUE)
+
+con <- DBI::dbConnect(duckdb::duckdb(), dbdir=db_path, read_only=FALSE)
+# Connection closed in final hidden chunk. Only temporary views are created.
+safe_mem <- toupper(trimws(as.character(params$memory_limit)))
+if (!grepl('^[0-9]+(MB|GB)$', safe_mem)) stop('memory_limit should be like 4GB or 2048MB')
+DBI::dbExecute(con, sprintf("SET memory_limit='%s'", safe_mem))
+DBI::dbExecute(con, sprintf('SET threads=%d', max(1, min(12, as.integer(params$threads)))))
+query <- function(sql) DBI::dbGetQuery(con, sql)
+text_sql <- function(x) paste0("'", gsub("'", "''", x, fixed=TRUE), "'")
+show_table <- function(x, n=25, digits=2) {
+  if (nrow(x)==0) return(knitr::kable(data.frame(Message='No qualifying records'), format='html'))
+  knitr::kable(utils::head(x,n), format='html', digits=digits,
+               table.attr='class="table table-striped table-condensed"')
+}
+plot_theme <- theme_minimal(base_size=12) +
+  theme(panel.grid.minor=element_blank(),
+        plot.title=element_text(face='bold'), legend.position='bottom')
+
+# Exact columns created by the v2 extraction report.
+required_columns <- c('airline_icao','airline_name','code_raw','callsign',
+  'aircraft_registration','aircraft_type','departure_utc','arrival_utc',
+  'origin_icao','destination_icao','definite_route','observed_minutes',
+  'flight_date_utc','flight_year','flight_month','year_month','source_quarter')
+if (!DBI::dbExistsTable(con,'flights')) stop('DuckDB has no flights table. Knit v2 first.')
+existing_columns <- DBI::dbListFields(con,'flights')
+missing_columns <- setdiff(required_columns,existing_columns)
+if (length(missing_columns)) stop('The cached flights schema is missing: ',
+                                 paste(missing_columns,collapse=', '), '. Knit v2 first.')
+
+# Core passenger-flight codes allow more interpretable carrier comparisons.
+# These are operating identifiers, NOT airline ownership or ticketing carriers.
+core_codes <- c('ACA','JZA','ROU','WJA','WEN','POE','FLE','TSC','SWG')
+# R Markdown parameters are locked while knitting: NEVER assign to params$...
+analysis_scope <- tolower(trimws(as.character(params$analysis_scope)))
+if (!(analysis_scope %in% c('core','all')))
+  stop('analysis_scope must be core or all')
+scope_clause <- if (identical(analysis_scope, 'core')) {
+  paste0('AND airline_icao IN (',
+         paste(vapply(core_codes, text_sql, character(1)), collapse=', '),
+         ')')
+} else {
+  ''
+}
+
+# All analyses use UTC timestamps (not airport-local time).
+# A stricter proxy for carrier/flight identity: matching 3-letter callsign prefix,
+# distinct resolved endpoints, and plausible observed flight duration.
+DBI::dbExecute(con, "CREATE OR REPLACE TEMP VIEW adv_audit AS
+ SELECT *,
+   CASE WHEN callsign IS NOT NULL AND regexp_matches(callsign, '^[A-Z]{3}')
+        AND SUBSTR(callsign,1,3)=airline_icao THEN 1 ELSE 0 END AS prefix_agrees,
+   CASE WHEN aircraft_registration IS NOT NULL AND
+             regexp_matches(UPPER(aircraft_registration), '^C-[A-Z0-9]{4,5}$')
+        THEN 1 ELSE 0 END AS canadian_registration_pattern,
+   CASE WHEN origin_icao IS NOT NULL AND destination_icao IS NOT NULL
+             AND origin_icao <> destination_icao THEN 1 ELSE 0 END AS plausible_route,
+   CASE WHEN observed_minutes BETWEEN 15 AND 1200 THEN 1 ELSE 0 END AS plausible_duration
+ FROM flights")
+DBI::dbExecute(con, paste0("CREATE OR REPLACE TEMP VIEW adv_clean AS
+ SELECT *,
+   LEAST(origin_icao, destination_icao) || '-' ||
+     GREATEST(origin_icao, destination_icao) AS corridor,
+   CASE WHEN airline_icao IN ('ACA','JZA','ROU') THEN 'Air Canada-branded operators'
+        WHEN airline_icao IN ('WJA','WEN') THEN 'WestJet-branded operators'
+        WHEN airline_icao='SWG' THEN 'Sunwing operator'
+        ELSE airline_name END AS operator_network
+ FROM adv_audit
+ WHERE prefix_agrees=1 AND plausible_route=1 AND plausible_duration=1 ",
+ scope_clause))
+
+raw_n <- query('SELECT COUNT(*) AS n FROM flights')$n[[1]]
+qual_n <- query('SELECT COUNT(*) AS n FROM adv_clean')$n[[1]]
+if (qual_n == 0) stop('The quality-filtered view contains no flights. ',
+                       'Inspect callsign prefixes and v2 airport parsing.')
+fmt <- function(x) format(round(as.numeric(x)), big.mark=',', scientific=FALSE, trim=TRUE)
+exclude_gap <- if (isTRUE(params$comparable_missing_may_days))
+  ' AND NOT (flight_month=5 AND DAY(flight_date_utc) BETWEEN 5 AND 7)' else ''
+min_corridor <- max(20L, as.integer(params$minimum_corridor_legs))
+min_active <- max(5L, as.integer(params$minimum_active_corridor_year))
+```
+
+> **How to interpret this report.** This project uses reconstructed **observed flight tracks**, not a census of scheduled/completed flights. Callsigns are ATC identifiers, not necessarily public flight numbers. Consequently, counts and concentration are **within this observed dataset**; they are *not* market shares, passenger volumes, airline revenue, cancellation rates, or schedule-delay rates. Source coverage changes across time and regions. Carrier prefixes can collide with other operators: the quality screen reduces this risk, but does not independently verify identity. Look at the diagnostics before interpreting a ranking.
+
+# 1. Analysis universe and data trust
+
+```{r scope}
+cat('**Source:** `', db_path, '`  \n', sep='')
+cat('**Input:** ', fmt(raw_n), ' observed Canadian-code matches; **', fmt(qual_n),
+    '** pass the advanced filter.  \n',sep='')
+cat('**Comparison scope:** `', analysis_scope, '` (',
+    if (analysis_scope=='core') paste(core_codes,collapse=', ') else 'all ICAO codes',
+    ').  \n',sep='')
+cat('**Coverage:** 2024-01-01 through 2026-09-30, as available in the v2 local database.  \n')
+```
+
+The advanced analyses require (1) the callsign prefix to agree with the selected three-letter operating code, (2) both airports to be resolved and different, and (3) an observed flight duration of 15–1,200 minutes. These restrictions **intentionally exclude** legitimate positioning, helicopter, training, circuit, ambiguous-airport and unusually long flights; that makes comparisons narrower, not more complete. The base file is unchanged. The default `core` scope compares nine major passenger operating identifiers. Set `analysis_scope: "all"` in the YAML header to include all matched codes in the *same quality-controlled analyses*.
+
+```{r audit}
+audit <- query("SELECT airline_icao, airline_name, COUNT(*) AS matched_rows,
+  SUM(prefix_agrees) AS matching_prefix,
+  SUM(plausible_route) AS different_resolved_airports,
+  SUM(plausible_duration) AS plausible_duration_rows,
+  SUM(canadian_registration_pattern) AS canadian_registration_format,
+  SUM(CASE WHEN prefix_agrees=1 AND plausible_route=1 AND plausible_duration=1
+           THEN 1 ELSE 0 END) AS quality_eligible_rows,
+  ROUND(100.0*SUM(CASE WHEN prefix_agrees=1 AND plausible_route=1
+        AND plausible_duration=1 THEN 1 ELSE 0 END)/COUNT(*),1) AS pct_quality_eligible
+ FROM adv_audit GROUP BY 1,2 ORDER BY matched_rows DESC")
+show_table(audit, 42)
+```
+
+**Identity warning:** Matching a callsign prefix cannot prove that a flight belongs to the named Canadian company. In v2, codes associated with Propair, Air Creebec, FLYGTA and Air Tindi contained suspicious overseas activity; the `all` setting is exploratory, not an independently verified national-airline panel. Aircraft registrations beginning `C-` offer corroboration but are not a universal requirement; foreign-registered leased aircraft exist.
+
+# 2. Operator activity, seasonality and like-for-like growth
+
+```{r monthly}
+monthly <- query("SELECT year_month, airline_icao, airline_name, operator_network,
+  COUNT(*) AS observed_legs
+  FROM adv_clean GROUP BY 1,2,3,4 ORDER BY 1,2")
+if (nrow(monthly)>0) {
+  leaders <- head(names(sort(tapply(monthly$observed_legs, monthly$airline_icao,
+                                    sum), decreasing=TRUE)),8)
+  mplot <- monthly[monthly$airline_icao %in% leaders, ]
+  mplot$month_date <- as.Date(paste0(mplot$year_month,'-01'))
+  ggplot(mplot,aes(month_date,observed_legs,color=airline_icao)) +
+    geom_line(linewidth=.85) + geom_point(size=1) +
+    scale_y_continuous(labels=comma) +
+    labs(title='Monthly observed flights, largest selected operating codes',
+         subtitle='Quality-screened observations; not an official flight-volume series',
+         x='Month (UTC)',y='Observed flight legs', color='Operating code') + plot_theme
+}
+```
+
+For annual comparisons, we use **January–September in each year**, rather than comparing partial 2026 with complete 2024 or 2025. Optionally, May 5–7 are omitted from *all* years to reduce the effect of a documented 2026 archive gap. This does not solve other coverage biases.
+
+```{r yoy}
+yoy_sql <- paste0("SELECT airline_icao, airline_name, flight_year AS year,
+  COUNT(*) AS observed_legs FROM adv_clean
+  WHERE flight_month BETWEEN 1 AND 9", exclude_gap,
+ " GROUP BY 1,2,3 ORDER BY airline_icao, year")
+yoy_long <- query(yoy_sql)
+yoy <- data.frame()
+if(nrow(yoy_long)) {
+  wide <- reshape(yoy_long[,c('airline_icao','airline_name','year','observed_legs')],
+                  idvar=c('airline_icao','airline_name'), timevar='year', direction='wide')
+  for (yr in 2024:2026) {
+    nm <- paste0('observed_legs.',yr)
+    if (!nm %in% names(wide)) wide[[nm]] <- NA_real_
+    wide[[nm]][is.na(wide[[nm]])] <- 0
+  }
+  yoy <- data.frame(airline_icao=wide$airline_icao, airline_name=wide$airline_name,
+      y2024=wide$observed_legs.2024,
+      y2025=wide$observed_legs.2025,
+      y2026=wide$observed_legs.2026)
+  yoy$change_2025_pct <- ifelse(yoy$y2024>=100,
+       round(100*(yoy$y2025/yoy$y2024-1),1),NA_real_)
+  yoy$change_2026_pct <- ifelse(yoy$y2025>=100,
+       round(100*(yoy$y2026/yoy$y2025-1),1),NA_real_)
+  yoy <- yoy[order(-yoy$y2026),]
+}
+show_table(yoy, 35)
+```
+
+**Interpretation:** A change is an observed-flight growth rate within this source and filter. It must not be described as confirmed traffic growth or loss without comparison to official schedules/operations data.
+
+# 3. Airline presence and concentration on corridors
+
+We collapse the two directions of a route into one **airport corridor** (e.g., `CYYZ-CYVR`). This avoids describing each direction as a separate competitive market. A code's flight share is its share of **observed legs** for that corridor, not passengers, seat capacity or sales. The Herfindahl index below is therefore a **tracking-based operating-code concentration proxy**, not a regulatory market HHI.
+
+```{r corridor-market}
+market <- query(sprintf("WITH code_counts AS (
+ SELECT corridor, airline_icao, COUNT(*) AS n
+ FROM adv_clean GROUP BY corridor, airline_icao
+), totals AS (SELECT corridor, SUM(n) AS total_legs,
+ COUNT(*) AS distinct_codes FROM code_counts GROUP BY corridor),
+ metrics AS (SELECT c.corridor, t.total_legs, t.distinct_codes,
+  SUM(10000.0*c.n*c.n/(t.total_legs*t.total_legs)) AS tracking_hhi,
+  MAX(100.0*c.n/t.total_legs) AS largest_code_pct
+ FROM code_counts c JOIN totals t USING(corridor)
+ GROUP BY 1,2,3)
+ SELECT corridor, total_legs, distinct_codes,
+ ROUND(tracking_hhi,0) AS tracking_hhi,
+ ROUND(largest_code_pct,1) AS largest_code_pct
+ FROM metrics WHERE total_legs >= %d AND distinct_codes >= 2
+ ORDER BY total_legs DESC LIMIT 80", min_corridor))
+show_table(market,30)
+```
+
+```{r hhi-plot}
+if (nrow(market)>0) {
+  view <- head(market,25)
+  ggplot(view, aes(x=reorder(corridor, tracking_hhi),y=tracking_hhi)) +
+    geom_col(fill='#37789b') + coord_flip() +
+    scale_y_continuous(limits=c(0,10000),labels=comma) +
+    labs(title='Observed operating-code concentration on busy corridors',
+         subtitle='HHI proxy from tracked flight counts; not commercial market power',
+         x='Airport corridor',y='Observed-code HHI (0–10,000)') + plot_theme
+}
+```
+
+```{r corridor-operators}
+corridor_operators <- query(sprintf("WITH x AS (SELECT corridor, airline_icao,
+ COUNT(*) AS n FROM adv_clean GROUP BY 1,2),
+ t AS (SELECT corridor,SUM(n) AS total FROM x GROUP BY 1)
+ SELECT x.corridor, x.airline_icao, x.n AS observed_legs,
+ ROUND(100.0*x.n/t.total,1) AS share_of_observed_pct
+ FROM x JOIN t USING(corridor)
+ WHERE t.total >= %d ORDER BY t.total DESC, x.corridor, x.n DESC LIMIT 400",min_corridor))
+show_table(corridor_operators,25)
+```
+
+Operating identifiers do not always equal independent competitors. In particular, Air Canada, Jazz and Rouge may represent the same branded network on a corridor; WestJet and WestJet Encore are also linked. Do not infer how many consumer ticketing choices exist from `distinct_codes`.
+
+# 4. Corridor winners and losers: 2025 vs 2026
+
+This is a **matched January–September** comparison with the same May exclusions in both years. A corridor must have at least 30 observed flights in each year to enter the changes table. A route appearing for the first time in the dataset may be a coverage change, not a launch.
+
+```{r corridor-change}
+change_sql <- paste0("SELECT airline_icao, airline_name, corridor,
+ SUM(CASE WHEN flight_year=2025 THEN 1 ELSE 0 END) AS legs_2025,
+ SUM(CASE WHEN flight_year=2026 THEN 1 ELSE 0 END) AS legs_2026
+ FROM adv_clean WHERE flight_year IN (2025,2026)
+ AND flight_month BETWEEN 1 AND 9", exclude_gap,
+ " GROUP BY 1,2,3")
+changes <- query(change_sql)
+changes <- changes[changes$legs_2025 >= 30 & changes$legs_2026 >= 30, ]
+if (nrow(changes)) {
+  changes$delta_legs <- changes$legs_2026-changes$legs_2025
+  changes$delta_pct <- round(100*(changes$legs_2026/changes$legs_2025-1),1)
+  changes <- changes[order(-abs(changes$delta_legs)),]
+}
+show_table(changes,35)
+```
+
+```{r change-plot}
+if (nrow(changes)) {
+  growth <- head(changes[order(-changes$delta_legs),],8)
+  decline <- head(changes[order(changes$delta_legs),],8)
+  chosen <- unique(rbind(growth,decline))
+  chosen$label <- paste(chosen$airline_icao, chosen$corridor)
+  ggplot(chosen, aes(x=reorder(label,delta_legs),y=delta_legs,
+                     fill=delta_legs >= 0)) +
+    geom_col(show.legend=FALSE) + coord_flip() +
+    scale_fill_manual(values=c('TRUE'='#278a78','FALSE'='#ba6258')) +
+    labs(title='Largest changes in observed legs on continuing corridors',
+         subtitle='Same Jan–Sep calendar window; source coverage may still differ',
+         x='Operating code / airport corridor',y='2026 minus 2025 observed legs') + plot_theme
+}
+```
+
+# 5. Network entry, exit and route portfolio stability
+
+We compare each operating code's **corridors with at least `r min_active` observed legs** during January–September 2025 and 2026. The **Jaccard index** is the number of active corridors in both years divided by the number active in either year. A low score suggests observed portfolio turnover, not proof of route closures or launches.
+
+```{r churn}
+churn_sql <- paste0("WITH yearly AS (
+ SELECT airline_icao, airline_name,corridor,flight_year,COUNT(*) AS n
+ FROM adv_clean WHERE flight_year IN (2025,2026) AND flight_month <= 9",
+ exclude_gap, " GROUP BY 1,2,3,4),
+ flags AS (SELECT airline_icao,airline_name,corridor,
+ MAX(CASE WHEN flight_year=2025 AND n>=",min_active," THEN 1 ELSE 0 END) AS a,
+ MAX(CASE WHEN flight_year=2026 AND n>=",min_active," THEN 1 ELSE 0 END) AS b
+ FROM yearly GROUP BY 1,2,3)
+ SELECT airline_icao, airline_name,
+ SUM(a) AS corridors_2025, SUM(b) AS corridors_2026,
+ SUM(CASE WHEN a=1 AND b=1 THEN 1 ELSE 0 END) AS common_corridors,
+ SUM(CASE WHEN a=0 AND b=1 THEN 1 ELSE 0 END) AS newly_observed_corridors,
+ SUM(CASE WHEN a=1 AND b=0 THEN 1 ELSE 0 END) AS no_longer_observed_corridors,
+ ROUND(1.0*SUM(CASE WHEN a=1 AND b=1 THEN 1 ELSE 0 END) /
+       NULLIF(SUM(CASE WHEN a=1 OR b=1 THEN 1 ELSE 0 END),0),3) AS jaccard
+ FROM flags GROUP BY 1,2 ORDER BY common_corridors DESC")
+churn <- query(churn_sql)
+show_table(churn,35,3)
+```
+
+```{r churn-plot}
+if (nrow(churn)) {
+  ggplot(churn, aes(x=reorder(airline_icao,jaccard), y=jaccard)) +
+    geom_col(fill='#5166a3') + coord_flip() +
+    scale_y_continuous(limits=c(0,1)) +
+    labs(title='Observed corridor-set stability, 2025–2026',
+         subtitle='Comparable Jan–Sep windows, minimum activity threshold applied',
+         x='Operating code',y='Jaccard similarity (1 = same corridor set)') + plot_theme
+}
+```
+
+# 6. Airport dependence and network breadth
+
+A carrier with most of its observed departures from one airport is more **geographically concentrated** in this dataset than one with evenly distributed departures. We compute departure-airport HHI and the top airport's share; these are more useful across differently sized operators than simply counting airports.
+
+```{r hub}
+airport_mix <- query("SELECT airline_icao, airline_name, origin_icao AS airport,
+ COUNT(*) AS n FROM adv_clean GROUP BY 1,2,3 ORDER BY airline_icao,n DESC")
+airport_profiles <- data.frame()
+if (nrow(airport_mix)) {
+  split_a <- split(airport_mix,airport_mix$airline_icao)
+  airport_profiles <- do.call(rbind,lapply(split_a,function(z){
+    z <- z[order(-z$n),]
+    p <- z$n/sum(z$n)
+    data.frame(airline_icao=z$airline_icao[1],
+               airline_name=z$airline_name[1],
+               distinct_departure_airports=nrow(z),
+               leading_airport=z$airport[1],
+               leading_airport_pct=round(100*p[1],1),
+               top_three_airports_pct=round(100*sum(head(p,3)),1),
+               departure_airport_hhi=round(10000*sum(p^2),0),
+               effective_departure_airports=round(1/sum(p^2),1))
+  }))
+  airport_profiles <- airport_profiles[order(-airport_profiles$distinct_departure_airports),]
+}
+show_table(airport_profiles,35)
+```
+
+```{r hub-chart}
+if (nrow(airport_profiles)) {
+  ggplot(airport_profiles, aes(x=reorder(airline_icao,leading_airport_pct),
+                               y=leading_airport_pct)) +
+    geom_col(fill='#9a6499') + coord_flip() +
+    labs(title='Dependence on the largest observed departure airport',
+         x='Operating code',y='% of recorded departures from top airport') + plot_theme
+}
+```
+
+# 7. Airport-pair direction imbalance
+
+A route may have different observed counts in the two directions. In the absence of collection bias, extreme asymmetry on major scheduled corridors is worth checking. Direction imbalance can also be driven by tracking gaps, incomplete airport assignments, one-way aircraft positioning, or actual operating patterns. It is **not** evidence of one-way passenger demand.
+
+```{r directional}
+directional <- query(sprintf("WITH d AS (
+  SELECT corridor, origin_icao, destination_icao, COUNT(*) AS legs
+  FROM adv_clean GROUP BY 1,2,3
+), agg AS (
+  SELECT corridor, SUM(legs) AS total,
+         MAX(legs) AS larger_direction, MIN(legs) AS smaller_direction,
+         COUNT(*) AS directions_observed FROM d GROUP BY 1
+)
+SELECT corridor, total AS observed_legs, larger_direction, smaller_direction,
+ ROUND(100.0*ABS(larger_direction-smaller_direction)/total,1) AS imbalance_pct
+FROM agg WHERE total >= %d AND directions_observed=2
+ORDER BY imbalance_pct DESC LIMIT 40",min_corridor))
+show_table(directional,35)
+```
+
+# 8. Aircraft rotations and ground-gap proxies
+
+The same registration can reveal approximate fleet activity. The `legs_per_active_day` denominator is **days when that registration was observed**, not all days in service. We also calculate gaps between one tracked arrival and the next departure for the same operating identifier and registration, *at the same resolved airport*. These are **not actual gate turnaround times**.
+
+```{r fleet}
+fleet <- query("SELECT airline_icao,airline_name,aircraft_registration,
+ COUNT(*) AS observed_legs, COUNT(DISTINCT flight_date_utc) AS active_days,
+ ROUND(1.0*COUNT(*)/NULLIF(COUNT(DISTINCT flight_date_utc),0),2)
+   AS legs_per_active_day,
+ ROUND(SUM(observed_minutes)/60.0,1) AS tracked_hours
+ FROM adv_clean WHERE aircraft_registration IS NOT NULL
+ GROUP BY 1,2,3 HAVING COUNT(*) >= 40
+ ORDER BY observed_legs DESC LIMIT 75")
+show_table(fleet,30)
+```
+
+```{r ground-gaps}
+ground_gaps <- query("WITH seq AS (
+ SELECT airline_icao,airline_name,aircraft_registration,
+ departure_utc,arrival_utc,origin_icao,destination_icao,
+ LAG(arrival_utc) OVER (PARTITION BY airline_icao,aircraft_registration
+                       ORDER BY departure_utc,arrival_utc) AS prev_arrival,
+ LAG(destination_icao) OVER (PARTITION BY airline_icao,aircraft_registration
+                       ORDER BY departure_utc,arrival_utc) AS prev_destination
+ FROM adv_clean WHERE aircraft_registration IS NOT NULL
+), eligible AS (
+ SELECT airline_icao,airline_name,
+ DATE_DIFF('minute',prev_arrival,departure_utc) AS gap_min
+ FROM seq WHERE prev_arrival IS NOT NULL AND prev_destination=origin_icao
+)
+SELECT airline_icao,airline_name,COUNT(*) AS matched_aircraft_transitions,
+ ROUND(MEDIAN(gap_min),1) AS median_ground_gap_min,
+ ROUND(QUANTILE_CONT(gap_min,0.25),1) AS p25_min,
+ ROUND(QUANTILE_CONT(gap_min,0.75),1) AS p75_min
+FROM eligible WHERE gap_min BETWEEN 25 AND 720
+GROUP BY 1,2 HAVING COUNT(*) >= 50 ORDER BY matched_aircraft_transitions DESC")
+show_table(ground_gaps,35)
+```
+
+```{r gaps-plot}
+if (nrow(ground_gaps)) {
+  ggplot(ground_gaps,aes(x=reorder(airline_icao,median_ground_gap_min),
+                         y=median_ground_gap_min)) +
+    geom_col(fill='#357a72') + coord_flip() +
+    labs(title='Median between-track aircraft ground gap',
+         subtitle='Same registration + airport; filtered to 25–720 minutes',
+         x='Operating code', y='Median observed gap (minutes)') + plot_theme
+}
+```
+
+# 9. Route-adjusted observed flight durations
+
+Comparing raw average durations between airlines is misleading when they serve different routes. Here, each flight is compared with the **median recorded duration for the same directional route and month** (only route-month cells with at least 20 observations). This is a useful descriptive check for flight-track differences; it is *not* a causal efficiency measure and not a delay metric.
+
+```{r adjusted-duration}
+route_adjusted <- query("WITH ref AS (
+ SELECT definite_route,year_month,
+ MEDIAN(observed_minutes) AS route_month_median,COUNT(*) AS cell_n
+ FROM adv_clean GROUP BY 1,2 HAVING COUNT(*) >= 20
+), comparisons AS (
+ SELECT f.airline_icao,f.airline_name,
+ f.observed_minutes-r.route_month_median AS diff_min
+ FROM adv_clean f JOIN ref r USING(definite_route,year_month)
+)
+SELECT airline_icao,airline_name,COUNT(*) AS legs_in_comparable_cells,
+ ROUND(AVG(diff_min),1) AS mean_minus_route_month_median_min,
+ ROUND(MEDIAN(diff_min),1) AS median_minus_route_month_median_min,
+ ROUND(QUANTILE_CONT(diff_min,0.9),1) AS p90_minus_reference_min
+FROM comparisons GROUP BY 1,2 HAVING COUNT(*) >= 200
+ORDER BY legs_in_comparable_cells DESC")
+show_table(route_adjusted,35)
+```
+
+```{r duration-plot}
+if(nrow(route_adjusted)) {
+  ggplot(route_adjusted,aes(x=reorder(airline_icao,median_minus_route_month_median_min),
+                            y=median_minus_route_month_median_min)) +
+    geom_col(fill='#b37b40') + coord_flip() +
+    geom_hline(yintercept=0,linetype='dashed') +
+    labs(title='Median deviation from same-route, same-month track duration',
+         subtitle='Descriptive only; unequal tracking coverage and route mix can bias comparisons',
+         x='Operating code',y='Median deviation (minutes)') + plot_theme
+}
+```
+
+# 10. Operating-day patterns and monthly recording anomalies
+
+These times are recorded in **UTC** across many local time zones. They describe source timestamps, not local departure banks. Monthly anomalies may reflect ADS-B availability, archive reconstruction, carrier changes, or flight activity; investigate before attributing them to demand or service reductions.
+
+```{r weekday}
+weekday <- query("SELECT airline_icao, DAYOFWEEK(departure_utc) AS dow_utc,
+ COUNT(*) AS n FROM adv_clean GROUP BY 1,2 ORDER BY 1,2")
+weekday$dow_name <- factor(c('Sun','Mon','Tue','Wed','Thu','Fri','Sat')[weekday$dow_utc+1],
+                            levels=c('Mon','Tue','Wed','Thu','Fri','Sat','Sun'))
+if(nrow(weekday)) {
+  totals <- tapply(weekday$n,weekday$airline_icao,sum)
+  weekday$share_of_operator_pct <- 100*weekday$n/as.numeric(totals[weekday$airline_icao])
+  ggplot(weekday,aes(x=dow_name,y=share_of_operator_pct,group=airline_icao,
+                     colour=airline_icao)) +
+    geom_line(linewidth=.85) + geom_point(size=1.6) +
+    labs(title='UTC day-of-week profile for selected operators',
+         subtitle='Percent within operator observations; UTC dates may differ from local dates',
+         x='UTC weekday',y='% of operator observed legs',colour='Operating code') + plot_theme
+}
+show_table(weekday,25)
+```
+
+```{r change-signals}
+# Flag unusually large year-over-year changes for a code and matching calendar month.
+# Flags are candidates for investigation, not documented disruptions.
+month_signals <- monthly
+if(nrow(month_signals)) {
+  month_signals$year <- as.integer(substr(month_signals$year_month,1,4))
+  month_signals$month <- as.integer(substr(month_signals$year_month,6,7))
+  year_a <- month_signals[month_signals$year==2025, c('airline_icao','month','observed_legs')]
+  year_b <- month_signals[month_signals$year==2026, c('airline_icao','month','observed_legs')]
+  names(year_a)[3] <- 'legs_2025'
+  names(year_b)[3] <- 'legs_2026'
+  month_signals <- merge(year_a,year_b,by=c('airline_icao','month'))
+  month_signals$change_pct <- round(100*(month_signals$legs_2026 /
+                                      pmax(1,month_signals$legs_2025)-1),1)
+  month_signals <- month_signals[month_signals$legs_2025>=100 &
+      abs(month_signals$change_pct)>=35, ]
+  month_signals <- month_signals[order(-abs(month_signals$change_pct)),]
+  show_table(month_signals,30)
+}
+```
+
+# 11. Decision-ready interpretation and methodological boundaries
+
+```{r headline}
+cat('**The source comprises ',fmt(raw_n),' observed flight rows; ',
+    fmt(qual_n),' qualify for this filtered analytical scope.**\n\n',sep='')
+if(nrow(market)) cat('**Largest multi-code corridor in this comparison:** `',
+   market$corridor[1], '` with ', fmt(market$total_legs[1]),
+   ' qualifying observed legs.\n\n',sep='')
+if(nrow(airport_profiles)) cat('**Greatest observed departure-airport breadth in this scope:** `',
+   airport_profiles$airline_icao[1], '` with ',
+   fmt(airport_profiles$distinct_departure_airports[1]),
+   ' distinct resolved origins.\n\n',sep='')
+if(nrow(churn)) {
+  stable <- churn[!is.na(churn$jaccard),]
+  if(nrow(stable)) {
+    best <- stable[which.max(stable$jaccard),]
+    cat('**Most stable recorded active-corridor set:** `',best$airline_icao,
+        '` (Jaccard ',best$jaccard,'). This is not evidence of profitability or demand.\n\n',sep='')
+  }
+}
+```
+
+**Suggested applications:** use these analyses to investigate overlapping operating networks, compare a carrier's *recorded* geographic footprint, identify potentially changing corridor frequencies, model route presence using year/month indicators, and study aircraft-turnaround proxies. To evaluate *true competitive intensity*, add schedules and aircraft seat capacity; to evaluate *reliability*, add scheduled and actual gate/runway times. None of the existing variables establishes passenger demand, fares, delays or cancellations.
+
+**Main sources of bias:** ADS-B coverage varies by region and period; airport candidates can be ambiguous; source algorithms and column availability changed between releases; some observed ICAO codes are misattributed to Canadian carriers; flight registrations can be absent; reconstructed tracks can be duplicated. The advanced filter does not guarantee any airline identification is correct. A full external operator/registration registry audit is required for definitive rankings.
+
+# 12. Export analysis tables to Excel
+
+```{r export}
+exports <- list(
+  DATA_QUALITY_BY_CODE=audit,
+  MONTHLY_SELECTED=monthly,
+  JAN_SEP_YOY=yoy,
+  CORRIDOR_CONCENTRATION=market,
+  CORRIDOR_OPERATOR_MIX=corridor_operators,
+  CORRIDOR_CHANGE_25_26=changes,
+  ROUTE_SET_STABILITY=churn,
+  AIRPORT_DEPENDENCE=airport_profiles,
+  DIRECTIONAL_BALANCE=directional,
+  AIRCRAFT_OBSERVATIONS=fleet,
+  GROUND_GAP_PROXIES=ground_gaps,
+  ROUTE_ADJUSTED_DURATION=route_adjusted,
+  WEEKDAY_UTC=weekday,
+  MONTHLY_CHANGE_FLAGS=month_signals
+)
+# The package does not export the entire multi-million-row table to Excel.
+# It keeps aggregates/summaries manageable. The flight-level truth remains in DuckDB.
+# A zero-column data frame cannot be written as an Excel sheet; add a note for such cases.
+exports <- lapply(exports, function(tab) {
+  if (ncol(tab) == 0L) data.frame(Note='No qualifying records') else tab
+})
+if(isTRUE(params$create_excel)) {
+  wb_path <- file.path(output_dir,'Canadian_Aviation_Advanced_Summary_v3.xlsx')
+  writexl::write_xlsx(exports, path=wb_path)
+  cat('**Excel workbook:** `',wb_path,'`  \n',sep='')
+}
+cat('**HTML report:** saved by Knit alongside the Rmd file.  \n')
+cat('**Original DuckDB flights table:** unchanged.  \n')
+cat('**Analysis scope:** ',analysis_scope,'; **May 5–7 calendar alignment:** ',
+    params$comparable_missing_may_days,'.  \n',sep='')
+```
+
+**Reproducibility:** Keep the v2 HTML, the v2 R Markdown, the original quarterly Parquet files, and the `airlines.csv` lookup. This version queries the cached DuckDB output, creates only temporary views, and never downloads a dataset or alters the existing `flights` table. Dataset: [MrAirspace aircraft-flight-schedules](https://github.com/MrAirspace/aircraft-flight-schedules), based on ADSBlol and associated enrichments; observe the source's ODbL licensing terms when redistributing derived data.
+
+```{r close, include=FALSE}
+DBI::dbDisconnect(con, shutdown=TRUE)
+```

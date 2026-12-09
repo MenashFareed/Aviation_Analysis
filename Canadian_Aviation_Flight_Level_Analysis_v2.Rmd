@@ -1,0 +1,591 @@
+---
+title: "Canadian Airlines | Flight-Level Operations Analysis — Airport Parsing Update"
+subtitle: "Observed aircraft movements, January 2024–September 2026"
+author: "Independent research using MrAirspace / ADSBlol data"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+    df_print: paged
+params:
+  raw_dir: "raw"
+  output_dir: "analysis_output"
+  start_date: "2024-01-01"
+  end_date: "2026-10-28"
+  memory_limit: "4GB"
+  threads: 4
+  rebuild: false
+  export_canadian_parquet: true
+  export_sample_rows: 10000
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=FALSE, warning=FALSE, message=FALSE,
+                      fig.width=10.5, fig.height=5.2, dpi=120,
+                      out.width='100%')
+
+# Install packages once from the RStudio console if needed:
+# install.packages(c('DBI','duckdb','ggplot2','scales','knitr','rmarkdown','writexl'))
+needed <- c('DBI','duckdb','ggplot2','scales','knitr','rmarkdown','writexl')
+missing <- needed[!vapply(needed, requireNamespace, logical(1), quietly=TRUE)]
+if (length(missing)) stop('Missing R packages: ', paste(missing, collapse=', '),
+                          '\nRun install.packages(c(',
+                          paste(sprintf('"%s"', missing), collapse=', '),
+                          ')) in the RStudio Console, then Knit again.')
+
+library(DBI)
+library(ggplot2)
+library(scales)
+
+# When Knit is clicked, the working directory is usually the Rmd directory.
+base_dir <- normalizePath(getwd(), winslash='/', mustWork=TRUE)
+win_home <- Sys.getenv('USERPROFILE', unset=path.expand('~'))
+find_raw <- function(input) {
+  candidates <- unique(c(
+    input,
+    file.path(base_dir, input),
+    file.path(base_dir, 'canadian_flight_full_loader', input),
+    file.path(win_home, 'Downloads', 'Canadian_Flights_Full_Archive_Loader',
+              'canadian_flight_full_loader', input),
+    file.path(path.expand('~'), 'Downloads', 'Canadian_Flights_Full_Archive_Loader',
+              'canadian_flight_full_loader', input)
+  ))
+  for (p in candidates) {
+    if (dir.exists(p) && length(list.files(p, pattern='\\.parquet$', ignore.case=TRUE)) > 0) {
+      return(normalizePath(p, winslash='/', mustWork=TRUE))
+    }
+  }
+  stop('Cannot find the downloaded .parquet files. Put this Rmd inside the',
+       ' canadian_flight_full_loader folder, beside raw/, or set params$raw_dir.',
+       '\nTried: ', paste(candidates, collapse=' | '))
+}
+raw_dir <- find_raw(params$raw_dir)
+project_dir <- dirname(raw_dir)
+out_dir <- if (grepl('^[A-Za-z]:', params$output_dir) ||
+               startsWith(params$output_dir, '/') ||
+               startsWith(params$output_dir, '\\\\')) {
+  params$output_dir
+} else file.path(project_dir, params$output_dir)
+dir.create(out_dir, showWarnings=FALSE, recursive=TRUE)
+out_dir <- normalizePath(out_dir, winslash='/', mustWork=TRUE)
+
+all_paths <- list.files(raw_dir, pattern='\\.parquet$', full.names=TRUE,
+                        ignore.case=TRUE)
+all_paths <- normalizePath(all_paths, winslash='/', mustWork=TRUE)
+file_quarters <- ifelse(
+  grepl('202[4-6]_Q[1-4]', basename(all_paths), ignore.case=TRUE),
+  sub('.*(202[4-6]_Q[1-4]).*', '\\1', basename(all_paths), ignore.case=TRUE),
+  '')
+valid <- nchar(file_quarters) > 0
+if (any(!valid)) warning('Ignoring unrecognized filename(s): ',
+                         paste(basename(all_paths[!valid]), collapse=', '))
+parquet_paths <- all_paths[valid]
+file_quarters <- toupper(file_quarters[valid])
+if (length(parquet_paths) == 0) stop('No recognized quarterly Parquet files found.')
+if (anyDuplicated(file_quarters)) stop('More than one Parquet file for one quarter. ',
+  'Keep one release per quarter in raw/: ',
+  paste(unique(file_quarters[duplicated(file_quarters)]), collapse=', '))
+ord <- order(file_quarters)
+parquet_paths <- parquet_paths[ord]
+file_quarters <- file_quarters[ord]
+manifest <- data.frame(quarter=file_quarters,
+                       filename=basename(parquet_paths),
+                       size_mb=round(file.info(parquet_paths)$size / 1024^2, 1),
+                       stringsAsFactors=FALSE)
+
+# Curated operator lookup. The original loader's airlines.csv takes priority.
+fallback_codes <- c(
+  ACA='Air Canada', ROU='Air Canada Rouge', JZA='Jazz Aviation',
+  WJA='WestJet', WEN='WestJet Encore', POE='Porter Airlines',
+  TSC='Air Transat', FLE='Flair Airlines', SWG='Sunwing Airlines',
+  CJT='Cargojet Airways', AIE='Air Inuit', ANT='Air North',
+  CAV='Calm Air', AKT='Canadian North', MPE='Canadian North',
+  PCO='Pacific Coastal Airlines', PVL='PAL Airlines', PSC='Pascan Aviation',
+  NRL='Nolinor Aviation', CDQ='Air Creebec', GLR='Central Mountain Air',
+  BLS='Bearskin Airlines', JBA='Helijet', MAL='Morningstar Air Express',
+  ASP='AirSprint', SYB='Skyservice Business Aviation',
+  NDL='Chrono Aviation', MBK='Chrono Aviation', CNK='Sunwest Aviation',
+  BFL='Buffalo Airways', TID='Air Tindi', PLR='Northwestern Air',
+  LSJ='Air Liaison', TOR='FLYGTA Airlines', CRW='Chartright Air',
+  NOJ='NovaJet', KNT='Flightpath Charter Airways', MAX='Max Aviation',
+  PRO='Propair', BFF='Air Nunavut', CJL='Canada Jetlines',
+  ASB='Air Spray', SDE='Air Partners')
+lookup_file <- file.path(project_dir, 'airlines.csv')
+if (file.exists(lookup_file)) {
+  lookup <- read.csv(lookup_file, stringsAsFactors=FALSE, fileEncoding='UTF-8-BOM')
+  if (!all(c('ICAO','Airline') %in% names(lookup)))
+    stop('airlines.csv must contain columns named ICAO and Airline.')
+  carriers <- data.frame(icao=toupper(trimws(lookup$ICAO)),
+                         airline_name=trimws(lookup$Airline),
+                         stringsAsFactors=FALSE)
+} else {
+  carriers <- data.frame(icao=names(fallback_codes),
+                         airline_name=unname(fallback_codes),
+                         stringsAsFactors=FALSE)
+}
+carriers <- unique(carriers[nchar(carriers$icao)==3 &
+                            nzchar(carriers$airline_name), , drop=FALSE])
+if (anyDuplicated(carriers$icao)) stop('Duplicate airline ICAO codes in airlines.csv.')
+
+sql_literal <- function(value) paste0("'", gsub("'", "''", value, fixed=TRUE), "'")
+safe_memory <- toupper(trimws(as.character(params$memory_limit)))
+if (!grepl('^[0-9]+(MB|GB)$', safe_memory)) stop('Invalid memory_limit parameter.')
+threads <- max(1L, min(16L, as.integer(params$threads)))
+start_day <- as.Date(params$start_date)
+end_day <- as.Date(params$end_date)
+if (is.na(start_day) || is.na(end_day) || start_day > end_day) stop('Invalid dates.')
+
+# The DB file allows repeated knitting without rescanning all 11 world-wide files.
+db_path <- file.path(out_dir, 'canadian_flight_analysis.duckdb')
+con <- DBI::dbConnect(duckdb::duckdb(), dbdir=db_path, read_only=FALSE)
+DBI::dbExecute(con, paste0('SET memory_limit=', sql_literal(safe_memory)))
+DBI::dbExecute(con, paste0('SET threads=', threads))
+DBI::dbExecute(con, 'SET preserve_insertion_order=false')
+DBI::dbWriteTable(con, 'carrier_codes', carriers, overwrite=TRUE)
+query <- function(q) DBI::dbGetQuery(con, q)
+
+fmt_int <- function(x) scales::comma(x, accuracy=1)
+style <- theme_minimal(base_size=12) +
+  theme(plot.title=element_text(face='bold', size=15),
+        plot.subtitle=element_text(colour='#6a7887'),
+        panel.grid.minor=element_blank(),
+        legend.position='bottom')
+blue <- '#176B98'
+lightblue <- '#A7C7DB'
+print_table <- function(tbl, n=25) {
+  if (nrow(tbl)==0) { cat('No qualifying observations.'); return(invisible(NULL)) }
+  knitr::kable(utils::head(tbl, n), format='html', digits=2,
+               table.attr='class="table table-striped table-condensed"')
+}
+```
+
+> **Scope and interpretation.** This is an analysis of *observed/reconstructed flights* from ADS-B data, **not** an official census of all flights. The source's ATC callsign is not necessarily the consumer-facing flight number. Airport fields can contain multiple candidate ICAO airports; this report assigns a definitive airport only when the field contains exactly one ICAO code, allowing surrounding punctuation such as list brackets or quotes. Start/end timestamps approximate runway events when coverage permits, otherwise first/last observed points. **No scheduled departure/arrival, cancellation, passenger or fare data are present, so on-time performance and cancellation rates cannot be calculated.**
+
+# 1. Input files and extraction
+
+```{r inventory}
+cat('**Raw folder:** `', raw_dir, '`  \n', sep='')
+cat('**Output folder:** `', out_dir, '`  \n', sep='')
+cat('**Study window:** ', as.character(start_day), ' to ', as.character(end_day), ' (UTC)  \n', sep='')
+cat('**Release files found:** ', nrow(manifest), '  \n', sep='')
+cat('**Canadian ICAO operator codes in lookup:** ', nrow(carriers), '  \n', sep='')
+print_table(manifest, 20)
+```
+
+## How flights are selected
+
+1. Read all provided quarterly Parquet files with **DuckDB**, unifying columns that differ by year (such as `AC_Type_Detailed`).
+2. Retain rows whose `Airline` code—or the first three letters of their callsign—matches a listed Canadian operating carrier. This identifies the observed **operator**, not necessarily the ticket-selling carrier.
+3. Apply the report date range. To prevent duplicates from *adjacent overlapping quarterly releases*, keep each flight only in the release corresponding to the **quarter of its origin timestamp**, as the publisher recommends. This **does not** remove potential reconstruction duplicates *within* an archive.
+4. Preserve each observed leg in a local DuckDB table. Never aggregate the underlying data before performing flight-level analyses.
+
+```{r load-and-filter}
+# On first Knit this is the costly step. Subsequent Knits reuse flights table.
+if (!DBI::dbExistsTable(con, 'flights') || isTRUE(params$rebuild) ||
+    !('atc_flight_suffix' %in% DBI::dbListFields(con, 'flights'))) {
+  source_list <- paste(vapply(parquet_paths, sql_literal, character(1)), collapse=', ')
+  sql_source <- paste0('read_parquet([', source_list,
+                       '], union_by_name=true, filename=true)')
+  DBI::dbExecute(con, 'DROP TABLE IF EXISTS flights')
+  build_query <- sprintf("\nCREATE TABLE flights AS\nWITH source_raw AS (\n SELECT\n   filename AS source_file,\n   regexp_extract(filename, '(202[4-6]_Q[1-4])', 1) AS source_quarter,\n   UPPER(TRIM(CAST(\"Airline\" AS VARCHAR))) AS code_raw,\n   NULLIF(UPPER(TRIM(CAST(\"Callsign\" AS VARCHAR))), '') AS callsign,\n   NULLIF(TRIM(CAST(\"Reg\" AS VARCHAR)), '') AS aircraft_registration,\n   NULLIF(TRIM(CAST(\"ICAO_Hex\" AS VARCHAR)), '') AS aircraft_hex,\n   NULLIF(TRIM(CAST(\"AC_Type\" AS VARCHAR)), '') AS aircraft_type,\n   NULLIF(TRIM(CAST(\"AC_Type_Description\" AS VARCHAR)), '') AS aircraft_description,\n   NULLIF(TRIM(CAST(\"AC_Type_Detailed\" AS VARCHAR)), '') AS aircraft_detailed,\n   TRY_CAST(\"Track_Origin_DateTime_UTC\" AS TIMESTAMP) AS departure_utc,\n   TRY_CAST(\"Track_Destination_DateTime_UTC\" AS TIMESTAMP) AS arrival_utc,\n   NULLIF(UPPER(TRIM(CAST(\"Track_Origin_ApplicableAirports\" AS VARCHAR))), '') AS origin_candidates,\n   NULLIF(UPPER(TRIM(CAST(\"Track_Destination_ApplicableAirports\" AS VARCHAR))), '') AS destination_candidates,\n   NULLIF(TRIM(CAST(\"Route_Validation_Based_on_Callsign\" AS VARCHAR)), '') AS callsign_route_validation,\n   NULLIF(TRIM(CAST(\"Track_Origin_FL_Ft\" AS VARCHAR)), '') AS origin_flight_level,\n   NULLIF(TRIM(CAST(\"Track_Destination_FL_Ft\" AS VARCHAR)), '') AS destination_flight_level\n FROM %s\n), candidates AS (\n SELECT *,\n   CASE WHEN code_raw IN (SELECT icao FROM carrier_codes) THEN code_raw\n        ELSE UPPER(SUBSTR(callsign,1,3)) END AS airline_icao\n FROM source_raw\n), filtered AS (\n SELECT candidates.*, cc.airline_name\n FROM candidates JOIN carrier_codes cc ON candidates.airline_icao = cc.icao\n WHERE departure_utc >= TIMESTAMP %s\n   AND departure_utc < TIMESTAMP %s\n   AND source_quarter = (CAST(YEAR(departure_utc) AS VARCHAR) || '_Q' || CAST(QUARTER(departure_utc) AS VARCHAR))\n), cleaned AS (\n SELECT *,\n   CAST(departure_utc AS DATE) AS flight_date_utc,\n   STRFTIME(departure_utc, '%%Y-%%m') AS year_month,\n   YEAR(departure_utc) AS flight_year,\n   MONTH(departure_utc) AS flight_month,\n   HOUR(departure_utc) AS departure_hour_utc,\n   DAYOFWEEK(departure_utc) AS day_of_week_utc,\n   CASE WHEN regexp_matches(COALESCE(callsign,''), '^[A-Z]{3}[0-9]{1,4}[A-Z]?$')\n        THEN SUBSTR(callsign,4) ELSE NULL END AS atc_flight_suffix,\n   DATE_DIFF('minute', departure_utc, arrival_utc) AS raw_observed_minutes,\n   CASE WHEN regexp_matches(COALESCE(origin_candidates,''), '^[^A-Z]*[A-Z]{4}[^A-Z]*$')\n        THEN regexp_extract(origin_candidates, '[A-Z]{4}') ELSE NULL END AS origin_icao,\n   CASE WHEN regexp_matches(COALESCE(destination_candidates,''), '^[^A-Z]*[A-Z]{4}[^A-Z]*$')\n        THEN regexp_extract(destination_candidates, '[A-Z]{4}') ELSE NULL END AS destination_icao\n FROM filtered\n)\nSELECT *,\n  CASE WHEN raw_observed_minutes BETWEEN 1 AND 1800\n       THEN raw_observed_minutes ELSE NULL END AS observed_minutes,\n  CASE WHEN origin_icao IS NOT NULL AND destination_icao IS NOT NULL\n       THEN origin_icao || '-' || destination_icao ELSE NULL END AS definite_route,\n  CASE WHEN arrival_utc IS NULL THEN 'Missing arrival time'\n       WHEN raw_observed_minutes <= 0 THEN 'Nonpositive elapsed time'\n       WHEN raw_observed_minutes > 1800 THEN 'Elapsed time over 30 h'\n       ELSE 'Plausible observed duration' END AS time_quality,\n  CASE WHEN origin_icao IS NOT NULL AND destination_icao IS NOT NULL\n       THEN 'Both endpoints identified'\n       ELSE 'One or both endpoints ambiguous' END AS route_quality\nFROM cleaned\n", sql_source,
+      sql_literal(paste0(start_day, ' 00:00:00')),
+      sql_literal(paste0(end_day + 1, ' 00:00:00')))
+  DBI::dbExecute(con, build_query)
+  was_rebuilt <- TRUE
+} else {
+  was_rebuilt <- FALSE
+}
+# Existing users already have a large cached DuckDB extraction. The original
+# parser required the entire candidate airport field to be precisely 'CYYZ',
+# so quoted/bracketed values such as ['CYYZ'] produced NULL for every airport.
+# This upgrades ONLY the derived route columns in the existing flights table,
+# without re-reading/downloading 11 large world-wide Parquet files.
+# It is idempotent. Each endpoint must contain precisely one standalone
+# four-letter ICAO code; multi-airport candidates remain unresolved.
+repair_needed <- query("SELECT COUNT(*) AS total, COUNT(origin_icao) AS valid_origins,
+                              COUNT(destination_icao) AS valid_destinations FROM flights")
+
+if (repair_needed$total[[1]] > 0 &&
+    (repair_needed$valid_origins[[1]] == 0 || repair_needed$valid_destinations[[1]] == 0)) {
+  DBI::dbExecute(con, "UPDATE flights SET
+   origin_icao = CASE WHEN regexp_matches(COALESCE(origin_candidates,''),
+                           '^[^A-Z]*[A-Z]{4}[^A-Z]*$')
+                      THEN regexp_extract(origin_candidates, '[A-Z]{4}') ELSE NULL END,
+   destination_icao = CASE WHEN regexp_matches(COALESCE(destination_candidates,''),
+                           '^[^A-Z]*[A-Z]{4}[^A-Z]*$')
+                      THEN regexp_extract(destination_candidates, '[A-Z]{4}') ELSE NULL END")
+  DBI::dbExecute(con, "UPDATE flights SET
+    definite_route = CASE WHEN origin_icao IS NOT NULL AND destination_icao IS NOT NULL
+                          THEN origin_icao || '-' || destination_icao ELSE NULL END,
+    route_quality = CASE WHEN origin_icao IS NOT NULL AND destination_icao IS NOT NULL
+                         THEN 'Both endpoints identified' ELSE 'One or both endpoints ambiguous' END")
+  routes_repaired <- TRUE
+} else {
+  routes_repaired <- FALSE
+}
+
+rows <- query('SELECT COUNT(*) AS observed_flights FROM flights')$observed_flights[[1]]
+if (rows==0) stop('No Canadian flights matched the code lookup. ',
+                  'Inspect airlines.csv and the source schema.')
+cat(if (was_rebuilt) '**Extraction complete.**' else '**Using the existing DuckDB extraction.**',
+    ' **', fmt_int(rows), '** observed Canadian-operated flight legs are available for analysis.  \n', sep='')
+cat('Flight-level data persist at `', db_path, '`. ',
+    'Set `rebuild: true` in the header if you change input files, carrier codes or dates.  \n', sep='')
+if (routes_repaired) cat('**Cached airport-field columns repaired in-place:** no worldwide Parquet reload was required.  \n')
+```
+
+# 2. Executive overview
+
+```{r overview-query}
+overview <- query("\nSELECT COUNT(*) AS observed_flights,\n COUNT(DISTINCT airline_icao) AS operator_codes,\n COUNT(DISTINCT airline_name) AS airline_names,\n COUNT(DISTINCT aircraft_registration) AS identifiable_aircraft,\n COUNT(DISTINCT definite_route) AS identified_routes,\n MIN(flight_date_utc) AS first_date, MAX(flight_date_utc) AS last_date,\n SUM(CASE WHEN definite_route IS NOT NULL THEN 1 ELSE 0 END) AS resolved_route_rows,\n SUM(CASE WHEN observed_minutes IS NOT NULL THEN 1 ELSE 0 END) AS duration_rows\nFROM flights")
+print_table(overview)
+```
+
+**Interpretation:** Figures count flight tracks observed by this source, **not all flights actually operated**. They must not be interpreted as airline market share. ADS-B coverage and source processing changed over time.
+
+# 3. Airline activity and mix
+
+```{r carrier-query}
+by_airline <- query("\nSELECT airline_name, airline_icao, COUNT(*) AS observed_flights,\n COUNT(DISTINCT flight_date_utc) AS observed_days,\n COUNT(DISTINCT aircraft_registration) AS aircraft_seen,\n ROUND(100.0 * COUNT(*) / (SELECT COUNT(*) FROM flights), 2) AS share_of_observed_pct\nFROM flights GROUP BY 1,2 ORDER BY observed_flights DESC")
+print_table(by_airline, 50)
+```
+
+```{r carrier-figure}
+show_airlines <- head(by_airline, 16)
+show_airlines$label <- paste0(show_airlines$airline_name, ' (', show_airlines$airline_icao, ')')
+ggplot(show_airlines, aes(x=reorder(label, observed_flights), y=observed_flights)) +
+  geom_col(fill=blue, width=.72) + coord_flip() +
+  scale_y_continuous(labels=comma, expand=expansion(mult=c(0,.09))) +
+  labs(title='Top Canadian carrier codes in the observation archive',
+       subtitle='Operational callsign-based attribution; includes cargo and regional operators',
+       x=NULL, y='Observed flights') + style
+```
+
+# 4. Monthly trends and comparable periods
+
+```{r monthly-query}
+by_month <- query("\nSELECT flight_year AS year, flight_month AS month, year_month,\n COUNT(*) AS observed_flights, COUNT(DISTINCT airline_icao) AS active_codes\nFROM flights GROUP BY 1,2,3 ORDER BY 1,2")
+monthly_carrier <- query("\nSELECT year_month, airline_name, airline_icao, COUNT(*) AS observed_flights\nFROM flights GROUP BY 1,2,3 ORDER BY year_month, observed_flights DESC")
+print_table(by_month, 48)
+```
+
+```{r month-line}
+by_month$month_date <- as.Date(paste0(by_month$year_month, '-01'))
+ggplot(by_month, aes(month_date, observed_flights)) +
+  geom_line(color=blue, linewidth=1.15) + geom_point(color=blue, size=1.6) +
+  scale_x_date(date_labels='%b %Y', date_breaks='3 months') +
+  scale_y_continuous(labels=comma) +
+  labs(title='Observed flight movements over time',
+       subtitle='Changes may reflect ADS-B coverage as well as real aviation activity',
+       x=NULL, y='Flights per month') + style +
+  theme(axis.text.x=element_text(angle=50, hjust=1))
+```
+
+```{r yoy-query}
+# Like-for-like Jan–Sep comparison prevents comparing full 2024/2025 with partial 2026.
+comparison <- query("\nSELECT flight_year AS year, COUNT(*) AS observed_flights_jan_sep,\n COUNT(DISTINCT airline_icao) AS carrier_codes\nFROM flights WHERE flight_month BETWEEN 1 AND 9\nGROUP BY flight_year ORDER BY flight_year")
+comparison$change_pct <- round(100 * (comparison$observed_flights_jan_sep /
+                              c(NA, head(comparison$observed_flights_jan_sep,-1)) - 1), 1)
+print_table(comparison)
+```
+
+Year-on-year changes above are **changes in recorded movements**, not independently validated changes in airline traffic. In particular, growth in ADS-B reception or changes to the reconstruction algorithm affect comparability.
+
+```{r top-airline-trends}
+top_codes <- head(by_airline$airline_icao, 6)
+plot_month_carrier <- monthly_carrier[monthly_carrier$airline_icao %in% top_codes, , drop=FALSE]
+plot_month_carrier$month_date <- as.Date(paste0(plot_month_carrier$year_month, '-01'))
+if (nrow(plot_month_carrier)) {
+ ggplot(plot_month_carrier, aes(month_date, observed_flights, color=airline_name)) +
+  geom_line(linewidth=.9) + scale_x_date(date_labels='%b %y', date_breaks='4 months') +
+  scale_y_continuous(labels=comma) +
+  labs(title='Monthly volume for six most-observed operator codes', x=NULL,
+       y='Observed flights', color='Operator') + style +
+  theme(axis.text.x=element_text(angle=45, hjust=1))
+}
+```
+
+# 5. Origin and destination airports
+
+```{r airports-query}
+origins <- query("\nSELECT origin_icao AS airport_icao, COUNT(*) AS observed_departures,\n COUNT(DISTINCT airline_icao) AS distinct_operator_codes\nFROM flights WHERE origin_icao IS NOT NULL\nGROUP BY 1 ORDER BY observed_departures DESC LIMIT 30")
+destinations <- query("\nSELECT destination_icao AS airport_icao, COUNT(*) AS observed_arrivals\nFROM flights WHERE destination_icao IS NOT NULL\nGROUP BY 1 ORDER BY observed_arrivals DESC LIMIT 30")
+cat('### Top origins\n')
+print_table(origins, 30)
+cat('\n### Top destinations\n')
+print_table(destinations, 30)
+```
+
+```{r airports-figure}
+show_origins <- head(origins, 15)
+if(nrow(show_origins)) {
+ ggplot(show_origins, aes(x=reorder(airport_icao, observed_departures),
+                          y=observed_departures)) +
+  geom_col(fill=blue, width=.74) + coord_flip() +
+  scale_y_continuous(labels=comma) +
+  labs(title='Top 15 recorded departure airports',
+       subtitle='Restricted to flights with one unambiguous origin ICAO code',
+       x='ICAO airport code', y='Observed departures') + style
+}
+```
+
+**Important:** Canadian airlines fly internationally. These airports are *worldwide* airports served by the selected Canadian operators; this is not a list limited to Canadian locations. When several nearby airports are plausible, the flight is excluded from these airport rankings rather than assigning one arbitrarily.
+
+# 6. Non-aggregated routes and busiest city pairs
+
+```{r routes-query}
+by_route <- query("\nSELECT origin_icao, destination_icao, definite_route,\n COUNT(*) AS observed_flights, COUNT(DISTINCT airline_icao) AS operating_codes,\n ROUND(MEDIAN(observed_minutes),1) AS median_observed_min\nFROM flights WHERE definite_route IS NOT NULL\nGROUP BY 1,2,3 ORDER BY observed_flights DESC LIMIT 40")
+print_table(by_route, 40)
+```
+
+```{r routes-figure}
+show_routes <- head(by_route, 18)
+if(nrow(show_routes)) {
+ ggplot(show_routes, aes(x=reorder(definite_route,observed_flights), y=observed_flights)) +
+  geom_col(fill='#138A8A', width=.76) + coord_flip() +
+  scale_y_continuous(labels=comma) +
+  labs(title='Most frequently observed airport-to-airport routes',
+       subtitle='ICAO origin–destination pairs; ambiguous endpoints excluded',
+       x=NULL, y='Observed flights') + style
+}
+```
+
+## Flight numbers / repeated ATC callsigns
+
+```{r callsign-query}
+by_callsign <- query("\nSELECT airline_name, airline_icao, callsign, COUNT(*) AS observed_legs,\n COUNT(DISTINCT definite_route) AS distinct_resolved_routes,\n ROUND(MEDIAN(observed_minutes),1) AS median_observed_min\nFROM flights WHERE callsign IS NOT NULL\nGROUP BY 1,2,3 HAVING COUNT(*) >= 10\nORDER BY observed_legs DESC LIMIT 50")
+print_table(by_callsign, 50)
+```
+
+The callsign is an **ATC flight identifier** and may differ from the public-facing flight number (including codeshares). Repeating callsigns can represent services on different dates; the exact flight instance is identified with the date and timestamp.
+
+```{r airline-routes-query}
+carrier_routes <- query("\nWITH grouped AS (\n SELECT airline_name, airline_icao, definite_route, COUNT(*) AS observed_flights\n FROM flights WHERE definite_route IS NOT NULL GROUP BY 1,2,3\n), ranked AS (\n SELECT *, ROW_NUMBER() OVER (PARTITION BY airline_icao ORDER BY observed_flights DESC, definite_route) AS route_rank\n FROM grouped\n)\nSELECT * FROM ranked WHERE route_rank <= 5\nORDER BY airline_name, route_rank")
+cat('### Five most-observed routes within each operator code\n')
+print_table(carrier_routes, 200)
+```
+
+# 7. Aircraft types, fleet observations and utilization proxy
+
+```{r aircraft-query}
+by_type <- query("\nSELECT COALESCE(aircraft_type,'Unknown') AS aircraft_type,\n COUNT(*) AS observed_flights, COUNT(DISTINCT aircraft_registration) AS unique_registrations,\n ROUND(MEDIAN(observed_minutes),1) AS median_observed_min\nFROM flights GROUP BY 1 ORDER BY observed_flights DESC LIMIT 35")
+by_registration <- query("\nSELECT airline_name, aircraft_registration,\n COUNT(*) AS observed_legs, COUNT(DISTINCT flight_date_utc) AS days_seen,\n ROUND(COUNT(*)*1.0/NULLIF(COUNT(DISTINCT flight_date_utc),0),2) AS legs_per_observed_day\nFROM flights WHERE aircraft_registration IS NOT NULL\nGROUP BY 1,2 HAVING COUNT(*) >= 10\nORDER BY observed_legs DESC LIMIT 35")
+cat('### Most common aircraft types\n')
+print_table(by_type,35)
+cat('\n### Most frequently observed aircraft registrations\n')
+print_table(by_registration,35)
+```
+
+```{r aircraft-figure}
+show_types <- head(by_type, 16)
+if (nrow(show_types)) {
+ ggplot(show_types, aes(reorder(aircraft_type, observed_flights), observed_flights)) +
+  geom_col(fill=blue) + coord_flip() + scale_y_continuous(labels=comma) +
+  labs(title='Aircraft type distribution in the observed flight data',
+       x='ICAO aircraft type', y='Observed legs') + style
+}
+```
+
+**Utilization caveat:** `legs_per_observed_day` is a *tracking-based proxy*, not scheduled fleet utilization. It divides recorded legs by days on which an aircraft was seen; missing flights and records affect the ratio.
+
+# 8. Temporal operating patterns (UTC)
+
+```{r temporal-query}
+by_hour <- query("\nSELECT departure_hour_utc AS hour_utc, COUNT(*) AS observed_flights\nFROM flights GROUP BY 1 ORDER BY 1")
+by_dow <- query("\nSELECT day_of_week_utc AS dow, COUNT(*) AS observed_flights\nFROM flights GROUP BY 1 ORDER BY 1")
+day_names <- c('Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday')
+by_dow$weekday <- factor(day_names[by_dow$dow + 1], levels=day_names)
+```
+
+```{r hourly-chart}
+ggplot(by_hour, aes(hour_utc, observed_flights)) +
+ geom_col(fill=blue, width=.85) + scale_x_continuous(breaks=seq(0,23,2)) +
+ scale_y_continuous(labels=comma) +
+ labs(title='Departure-track start hour (UTC)',
+      subtitle='Not local airport time: worldwide time zones affect this distribution',
+      x='Hour of day (UTC)', y='Observed flights') + style
+```
+
+```{r weekday-chart}
+ggplot(by_dow, aes(weekday, observed_flights)) +
+ geom_col(fill='#138A8A', width=.75) +
+ scale_y_continuous(labels=comma) +
+ labs(title='Day-of-week distribution (UTC)', x=NULL, y='Observed flights') + style +
+ theme(axis.text.x=element_text(angle=25,hjust=1))
+```
+
+# 9. Recorded elapsed flight time
+
+```{r duration-query}
+duration_by_carrier <- query("\nSELECT airline_name, airline_icao, COUNT(observed_minutes) AS usable_legs,\n ROUND(AVG(observed_minutes),1) AS avg_minutes,\n ROUND(MEDIAN(observed_minutes),1) AS median_minutes,\n ROUND(QUANTILE_CONT(observed_minutes, 0.9),1) AS p90_minutes\nFROM flights GROUP BY 1,2 HAVING COUNT(observed_minutes) >= 50\nORDER BY usable_legs DESC")
+print_table(duration_by_carrier,40)
+```
+
+```{r duration-distribution}
+duration_hist <- query("\nSELECT CAST(FLOOR(observed_minutes / 30.0)*30 AS INTEGER) AS bucket_start_min,\n COUNT(*) AS observed_flights\nFROM flights WHERE observed_minutes BETWEEN 1 AND 1200\nGROUP BY 1 ORDER BY 1")
+if (nrow(duration_hist)) {
+ ggplot(duration_hist, aes(bucket_start_min, observed_flights)) +
+  geom_col(fill=blue, width=27) + scale_x_continuous(breaks=seq(0,1200,120)) +
+  scale_y_continuous(labels=comma) +
+  labs(title='Distribution of observed flight/track durations',
+       subtitle='30-minute bins; durations above 20 hours omitted from the chart only',
+       x='Observed elapsed minutes', y='Observed flights') + style
+}
+```
+
+**Time caveat:** Durations are computed from reported flight-track origin/end timestamps. They may differ from true runway-to-runway durations if ADS-B coverage is incomplete, and they are **not delay durations**.
+
+# 10. Data completeness, anomaly flags and coverage
+
+## Airport-candidate field diagnostics
+
+The source may store airport codes as quoted lists (for example, `['CYYZ']`),
+not plain `CYYZ`. The revised parser permits wrapper punctuation but does **not**
+choose among multiple possible airports. Below are the resolution counts and
+an inspectable sample of the original, unmodified source values. If no routes
+are resolved even after this repair, use these rows to determine the actual
+format before adopting a more permissive parser.
+
+```{r candidate-diagnostics}
+parse_diagnostics <- query("SELECT
+ COUNT(*) AS flights,
+ SUM(CASE WHEN origin_icao IS NOT NULL THEN 1 ELSE 0 END) AS single_origin,
+ SUM(CASE WHEN destination_icao IS NOT NULL THEN 1 ELSE 0 END) AS single_destination,
+ SUM(CASE WHEN definite_route IS NOT NULL THEN 1 ELSE 0 END) AS full_route,
+ ROUND(100.0 * SUM(CASE WHEN definite_route IS NOT NULL THEN 1 ELSE 0 END)/COUNT(*), 2) AS route_pct
+ FROM flights")
+print_table(parse_diagnostics)
+raw_airport_examples <- query("SELECT DISTINCT
+  origin_candidates AS raw_origin,
+  destination_candidates AS raw_destination,
+  callsign_route_validation AS callsign_route_reference
+ FROM flights
+ WHERE origin_candidates IS NOT NULL OR destination_candidates IS NOT NULL
+ LIMIT 30")
+print_table(raw_airport_examples, 30)
+example_export <- file.path(out_dir,'airport_candidate_examples.csv')
+write.csv(raw_airport_examples, example_export, row.names=FALSE, na='')
+cat('Original source examples exported to `', example_export, '`.  \n', sep='')
+if (parse_diagnostics$full_route[[1]] == 0) {
+ cat('**Attention: zero resolved routes.** This is a parsing / source-format limitation, not evidence that all source airports are missing. Please share `airport_candidate_examples.csv` for a tailored fix.  \n')
+}
+```
+
+```{r quality-query}
+quality <- query("\nSELECT COUNT(*) AS matched_observations,\n SUM(CASE WHEN callsign IS NULL THEN 1 ELSE 0 END) AS missing_callsign,\n SUM(CASE WHEN aircraft_registration IS NULL THEN 1 ELSE 0 END) AS missing_registration,\n SUM(CASE WHEN arrival_utc IS NULL THEN 1 ELSE 0 END) AS missing_arrival,\n SUM(CASE WHEN origin_icao IS NULL THEN 1 ELSE 0 END) AS ambiguous_or_missing_origin,\n SUM(CASE WHEN destination_icao IS NULL THEN 1 ELSE 0 END) AS ambiguous_or_missing_destination,\n SUM(CASE WHEN definite_route IS NULL THEN 1 ELSE 0 END) AS route_not_resolved,\n SUM(CASE WHEN observed_minutes IS NULL THEN 1 ELSE 0 END) AS invalid_or_missing_duration,\n SUM(CASE WHEN raw_observed_minutes <= 0 THEN 1 ELSE 0 END) AS nonpositive_intervals,\n SUM(CASE WHEN raw_observed_minutes > 1800 THEN 1 ELSE 0 END) AS intervals_over_30h\nFROM flights")
+by_quality <- query("\nSELECT source_quarter, COUNT(*) AS observed_flights,\n SUM(CASE WHEN definite_route IS NOT NULL THEN 1 ELSE 0 END) AS identifiable_routes,\n SUM(CASE WHEN observed_minutes IS NOT NULL THEN 1 ELSE 0 END) AS plausible_durations,\n ROUND(100.0 * SUM(CASE WHEN definite_route IS NOT NULL THEN 1 ELSE 0 END) / COUNT(*),1) AS pct_routes_resolved\nFROM flights GROUP BY 1 ORDER BY 1")
+print_table(quality)
+cat('\n### Quality and counts by quarterly source\n')
+print_table(by_quality,20)
+```
+
+```{r quality-chart}
+if (nrow(by_quality)) {
+ ggplot(by_quality, aes(source_quarter, pct_routes_resolved)) +
+  geom_col(fill=blue) + coord_cartesian(ylim=c(0,100)) +
+  labs(title='Share with unambiguous origin AND destination',
+       subtitle='Data quality measure; changes may reflect source processing changes',
+       x='Source quarter', y='Percentage of observed flights') + style +
+  theme(axis.text.x=element_text(angle=45,hjust=1))
+}
+```
+
+The report excludes flights lacking an origin timestamp because a quarter cannot be reliably assigned to them. Missing source quarters are **not zero flights**. The archive has specific known missing/incomplete days and later years may have different reception and reconstruction coverage.
+
+# 11. Outputs saved for Excel, further R analysis and sharing
+
+```{r exports}
+# These tables are small enough for Excel. The full detail remains in DuckDB.
+source_manifest <- merge(manifest, by_quality,
+                         by.x='quarter', by.y='source_quarter', all.x=TRUE, sort=FALSE)
+source_manifest <- source_manifest[match(manifest$quarter,source_manifest$quarter),]
+metadata <- data.frame(
+  property=c('Source','Source URL','License','Date range (UTC)','Records',
+             'Input quarters','Airline ICAO codes','Local DuckDB source',
+             'Interpretation warning'),
+  value=c('MrAirspace aircraft-flight-schedules / ADSBlol',
+          'https://github.com/MrAirspace/aircraft-flight-schedules',
+          'Open Database License 1.0 (ODbL)',
+          paste(start_day, 'to', end_day), as.character(rows),
+          paste(manifest$quarter, collapse=', '), nrow(carriers),
+          db_path, 'ADS-B-based observations; not actual universal flight totals'),
+  stringsAsFactors=FALSE)
+
+# Small, inspectable sample; NOT the complete data.
+limit_n <- max(0L, min(as.integer(params$export_sample_rows), 30000L))
+sample_flights <- if (limit_n > 0) query(sprintf("\nSELECT flight_date_utc, airline_name, airline_icao, callsign, atc_flight_suffix, aircraft_registration,\n aircraft_type, departure_utc, arrival_utc, observed_minutes, origin_icao,\n destination_icao, definite_route, source_quarter, time_quality, route_quality\nFROM flights ORDER BY departure_utc DESC LIMIT %d", limit_n)) else data.frame()
+
+workbook <- list(
+  READ_ME=metadata,
+  SOURCE_QUARTERS=source_manifest,
+  AIRLINES=by_airline,
+  MONTHLY=by_month,
+  YEAR_COMPARISON=comparison,
+  CARRIER_MONTHLY=monthly_carrier,
+  TOP_ORIGINS=origins,
+  TOP_DESTINATIONS=destinations,
+  TOP_ROUTES=by_route,
+  CARRIER_TOP_ROUTES=carrier_routes,
+  REPEATED_CALLSIGNS=by_callsign,
+  AIRCRAFT_TYPES=by_type,
+  TAIL_NUMBERS=by_registration,
+  UTC_HOURS=by_hour,
+  UTC_WEEKDAYS=by_dow,
+  FLIGHT_DURATIONS=duration_by_carrier,
+  DATA_QUALITY=quality,
+  QUALITY_BY_QUARTER=by_quality,
+  FLIGHT_SAMPLE=sample_flights)
+
+summary_path <- file.path(out_dir,'Canadian_Flight_Analysis_Summary.xlsx')
+writexl::write_xlsx(workbook, path=summary_path)
+
+# Smaller, granular output: a Parquet of ONLY matching Canadian operating flights.
+# Export is optional, because it may still be hundreds of MB.
+parquet_export_path <- file.path(out_dir,'Canadian_Observed_Flights_Filtered.parquet')
+if (isTRUE(params$export_canadian_parquet) &&
+    (was_rebuilt || !file.exists(parquet_export_path))) {
+  if (file.exists(parquet_export_path)) file.remove(parquet_export_path)
+  DBI::dbExecute(con, sprintf(
+    'COPY (SELECT * FROM flights) TO %s (FORMAT PARQUET, COMPRESSION ZSTD)',
+    sql_literal(parquet_export_path)))
+}
+cat('**Excel analysis:** `', summary_path, '`  \n', sep='')
+cat('**Local full detail DB:** `', db_path, '`  \n', sep='')
+if (isTRUE(params$export_canadian_parquet)) {
+ cat('**Canadian-only Parquet:** `', parquet_export_path, '`  \n', sep='')
+}
+cat('**Excel flight sample:** ', fmt_int(nrow(sample_flights)), ' recent rows, included as a convenience; the full detail is in DuckDB/Parquet.  \n', sep='')
+```
+
+## Optional: smaller files to upload for another analysis
+
+The full worldwide Parquet files never need to leave your computer. If even the Canadian-only Parquet is too large, you can export **one Canadian quarter at a time** by running this in the RStudio console after knitting (adjust the path if needed):
+
+```r
+library(DBI)
+library(duckdb)
+con2 <- dbConnect(duckdb(), dbdir="analysis_output/canadian_flight_analysis.duckdb")
+dbExecute(con2, "COPY (SELECT * FROM flights WHERE source_quarter = '2025_Q1')
+                 TO 'analysis_output/canadian_2025_Q1.parquet'
+                 (FORMAT PARQUET, COMPRESSION ZSTD)")
+dbDisconnect(con2, shutdown=TRUE)
+```
+
+**Note:** The code above assumes RStudio's working directory is `canadian_flight_full_loader`, where `analysis_output` is created. Run it only *after* knitting finishes and closes the main DB connection.
+
+# 12. Research conclusions and next steps
+
+- **Strong use cases:** tracked flight frequency by airline and route, airport and aircraft-type breakdowns, seasonal patterns, aircraft-registration-based analysis, approximate observed flight durations, and auditing data quality.
+- **Not supported by this archive alone:** cancellation rates, actual schedule delays, airline market share, passenger counts, load factors, revenue, and true aircraft utilization.
+- **Next enrichment step:** join a licensed flight schedule/status dataset by operating carrier, callsign/flight ID, date, and airport; retain a match-quality field, and only then calculate delay metrics.
+- **For reproducibility:** preserve the raw quarterly files, your `airlines.csv` lookup, extraction parameters, source license, and this R Markdown report.
+
+**Source:** [MrAirspace / aircraft-flight-schedules](https://github.com/MrAirspace/aircraft-flight-schedules) by Sebastiaan Menger; underlying ADSBlol data, callsign/route validation (vradarserver / Andrew Whewell), and adsbdb aircraft enrichment. Dataset licensed under [ODbL 1.0](https://github.com/MrAirspace/aircraft-flight-schedules/blob/main/LICENSE-ODbL.txt). Reuse under the applicable license terms.
+
+```{r cleanup, include=FALSE}
+DBI::dbDisconnect(con, shutdown=TRUE)
+```
