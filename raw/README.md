@@ -1,0 +1,3 @@
+# Raw inputs (not committed)
+
+Download one Parquet file per quarter from the [upstream releases](https://github.com/MrAirspace/aircraft-flight-schedules/releases): 2024 Q1 through 2026 Q3 inclusive. Use the detailed releases for 2025 and 2026. Place them here. Filenames must contain `YYYY_Qn` (e.g. `2024_Q1_github.parquet`). See [manifest.csv](manifest.csv) for filenames and sizes recorded by the original run. Do not download both the regular and detailed version for the same quarter. Do not rename a file to a different quarter. These files total approximately 7 GiB. The manifest is historical, not a checksum verification. Read [data provenance](../DATA_PROVENANCE.md) before redistributing data.
